@@ -176,6 +176,8 @@ unsafe fn solve_fast(buf: &[u8], st: &mut State, out: &mut Vec<u8>, flushed: &mu
         i += TAIL.len();
         if i == len - 1 {
             out.push(b']');
+            #[cfg(feature = "prof")]
+            st.sizes(out.capacity());
             return true;
         }
         if buf[i] != b',' {
@@ -712,7 +714,12 @@ impl State {
                     e = i;
                     break 'outer;
                 }
-                let c2 = *bp.add(i + 1);
+                let mut c2 = *bp.add(i + 1);
+                // \r\n, a quarter of the lines: the \n right behind needs no scan of its own
+                if c2 == b'r' && *bp.add(i + 2) == BACKSLASH && *bp.add(i + 3) == b'n' && i + 3 < e {
+                    i += 2;
+                    c2 = b'n';
+                }
                 if c2 == b'n' {
                     let le = i + 2;
                     let id = self.line_id(bp, ls, le, which, ids.len());
@@ -834,6 +841,41 @@ impl State {
                 }
             }
             slot = (slot + 1) & mask;
+        }
+    }
+
+    /// Prints each buffer's capacity in KiB (profiling builds only).
+    #[cfg(feature = "prof")]
+    fn sizes(&self, out_cap: usize) {
+        extern "C" {
+            fn dprintf(fd: i32, fmt: *const u8, ...) -> i32;
+        }
+        let kb = |c: usize, sz: usize| ((c * sz) >> 10) as i64;
+        unsafe {
+            dprintf(
+                2,
+                b"KiB out %ld tab %ld ids %ld %ld %ld id_se %ld %ld pos %ld trace %ld rows %ld sa %ld %ld uo %ld %ld gv %ld gchain %ld ganc %ld gprev %ld keep %ld %ld\n\0".as_ptr(),
+                kb(out_cap, 1),
+                kb(self.tab.capacity(), 8),
+                kb(self.a.capacity(), 4) + kb(self.b.capacity(), 4),
+                kb(self.a_s.capacity(), 4) + kb(self.b_s.capacity(), 4),
+                kb(self.a_nl.capacity(), 1) + kb(self.b_nl.capacity(), 1),
+                kb(self.id_s.capacity(), 4),
+                kb(self.id_e.capacity(), 4),
+                kb(self.id_pos.capacity(), 4),
+                kb(self.trace.capacity(), 4),
+                kb(self.rows.capacity(), 12),
+                kb(self.sa.capacity(), 4),
+                kb(self.sb.capacity(), 4),
+                kb(self.uo.capacity(), 4),
+                kb(self.un.capacity(), 4),
+                kb(self.gv.capacity(), 4),
+                kb(self.gchain.capacity(), 8),
+                kb(self.ganc.capacity(), 8),
+                kb(self.gprev.capacity(), 4),
+                kb(self.keep_a.capacity(), 1),
+                kb(self.keep_b.capacity(), 1),
+            );
         }
     }
 
@@ -1147,7 +1189,13 @@ impl State {
             // the new row at nb, a dead pad on each side
             let nb = pbase + pcnt + 2;
             if tr.len() < nb + cnt + 1 {
-                tr.resize((nb + cnt + 1).max(tr.len() * 2), DEAD);
+                // every entry a row uses is written below (its pads included) before any is read, so growing needs
+                // no fill: pages past the rows in use are never touched
+                let need = nb + cnt + 1;
+                if tr.capacity() < need {
+                    tr.reserve(need.max(tr.capacity() * 2) - tr.len());
+                }
+                unsafe { tr.set_len(need) };
             }
             unsafe {
                 let t = tr.as_mut_ptr();
