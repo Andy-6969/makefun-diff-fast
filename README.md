@@ -10,9 +10,12 @@ far less CPU time.
 
 ## Files
 
-- `main.ts`: the program the harness runs. It reads `/input/cases.json` and writes `/output/answers.json`.
+- `main.ts`: the program the harness runs. It loads `diff.node`, which reads `/input/cases.json` and writes
+  `/output/answers.json` as it loads; if that addon cannot load here, `engine.cjs` does the same job in WebAssembly.
+- `diff.node`: the engine built for Linux x86-64 as a Node-API addon (`engine/src/lib.rs` + `engine/src/native.rs`,
+  `engine/build-native.sh`). It maps the input file instead of copying it and calls only libc's oldest functions.
 - `solve.js`: `run(input)` returns one case's patch, and `answerFile(in, out)` answers a whole file.
-- `engine.wasm`: the engine, built from `engine/src/lib.rs` (Rust, `wasm32-unknown-unknown`, SIMD128).
+- `engine.cjs`, `engine.wasm`: the same engine built for `wasm32-unknown-unknown` (SIMD128), and its loader.
 - `fallback.cjs`: the same answers in plain JavaScript. It handles any input the engine refuses: a JSON spelling
   that `JSON.stringify` never writes.
 - `tests/`: checks against the reference and timing tools.
@@ -46,6 +49,7 @@ tests compare the cut search with the full search on thousands of drawn cases.
 ## Build and test
 
     cd engine && cargo build --release && cp target/wasm32-unknown-unknown/release/diffengine.wasm ../engine.wasm
+    sh engine/build-native.sh                                        # diff.node, on Linux x86-64
     node tests/grade.mjs <kit> <kit>/practice/input/cases.json 5   # identical answers, wall time
     node tests/gen.ts <kit> cases.json 40 seed && node tests/verify.mjs cases.json   # engine vs full search
     node tests/check.mjs <kit> 3000                                  # fallback.cjs vs makefun-diff on random pairs

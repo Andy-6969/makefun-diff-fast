@@ -14,14 +14,24 @@
 
 #![allow(clippy::missing_safety_doc)]
 
+#[cfg(target_arch = "wasm32")]
 use core::arch::wasm32::*;
+#[cfg(target_arch = "x86_64")]
+use core::arch::x86_64::*;
 use std::alloc::{alloc as sys_alloc, Layout};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod native;
+
 // Profiling (built only with --features prof): the host's clock and per-phase totals, read by tests/bench.
-#[cfg(feature = "prof")]
+#[cfg(all(feature = "prof", target_arch = "wasm32"))]
 #[link(wasm_import_module = "env")]
 extern "C" {
     fn now() -> f64;
+}
+#[cfg(all(feature = "prof", not(target_arch = "wasm32")))]
+unsafe fn now() -> f64 {
+    native::now_ms()
 }
 #[cfg(feature = "prof")]
 pub static mut PROF: [f64; 16] = [0.0; 16];
@@ -375,7 +385,37 @@ unsafe fn same(buf: *const u8, s1: usize, s2: usize, n: usize) -> bool {
 
 const BACKSLASH: u8 = 0x5c;
 
+/// The 16 bytes at p as a bitmask: bit k is set when byte k is c1 or c2 (SSE2, x86-64's baseline).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn mask2(p: *const u8, c1: u8, c2: u8) -> u32 {
+    let x = _mm_loadu_si128(p as *const __m128i);
+    let m = _mm_or_si128(_mm_cmpeq_epi8(x, _mm_set1_epi8(c1 as i8)), _mm_cmpeq_epi8(x, _mm_set1_epi8(c2 as i8)));
+    _mm_movemask_epi8(m) as u32
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn find1(bp: *const u8, i: usize, e: usize, c: u8) -> usize {
+    find2(bp, i, e, c, c)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn find2(bp: *const u8, mut i: usize, e: usize, c1: u8, c2: u8) -> usize {
+    while i < e {
+        let m = mask2(bp.add(i), c1, c2);
+        if m != 0 {
+            let r = i + m.trailing_zeros() as usize;
+            return if r < e { r } else { e };
+        }
+        i += 16;
+    }
+    e
+}
+
 /// The first index from i (before e) whose byte is c, else e. Reads up to 15 bytes past e (the host pads 16).
+#[cfg(target_arch = "wasm32")]
 #[inline(always)]
 unsafe fn find1(bp: *const u8, mut i: usize, e: usize, c: u8) -> usize {
     let v = u8x16_splat(c);
@@ -391,6 +431,7 @@ unsafe fn find1(bp: *const u8, mut i: usize, e: usize, c: u8) -> usize {
 }
 
 /// The first index from i (before e) whose byte is c1 or c2, else e. Reads up to 15 bytes past e.
+#[cfg(target_arch = "wasm32")]
 #[inline(always)]
 unsafe fn find2(bp: *const u8, mut i: usize, e: usize, c1: u8, c2: u8) -> usize {
     let (v1, v2) = (u8x16_splat(c1), u8x16_splat(c2));
