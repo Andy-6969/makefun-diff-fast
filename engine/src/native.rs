@@ -3,14 +3,82 @@
 //
 // Loading the addon does the whole job: its N-API entry point reads $MAKEFUN_INPUT_DIR/cases.json (default /input),
 // runs the same solve() the WebAssembly build runs, writes $MAKEFUN_OUTPUT_DIR/answers.json (default /output) and
-// hands back `true`. If anything fails it writes nothing and hands back the exports object unchanged, and main.ts
-// then answers with the WebAssembly engine instead. It calls only libc's oldest entry points (open, read, write,
-// lseek, close, getenv) and one N-API function, so it loads on any glibc a Node 22 image ships.
+// ends the process at once (_exit(0): the answers are written and closed, and nothing else is left to do). If
+// anything fails it hands back the exports object unchanged, and main.ts answers with the WebAssembly engine.
+//
+// The addon is built without std and linked with -nostdlib: it needs no library, and every libc function it calls
+// (open, read, write, lseek, mmap, malloc and the like, unversioned) is bound when Node loads it, to the libc Node
+// itself runs on. So it loads on any glibc a Node 22 image ships, old or new, and on musl.
 
+use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_void};
 
 type NapiEnv = *mut c_void;
 type NapiValue = *mut c_void;
+
+extern "C" {
+    fn malloc(n: usize) -> *mut c_void;
+    fn calloc(n: usize, size: usize) -> *mut c_void;
+    fn realloc(p: *mut c_void, n: usize) -> *mut c_void;
+    fn free(p: *mut c_void);
+    fn posix_memalign(out: *mut *mut c_void, align: usize, n: usize) -> c_int;
+    fn abort() -> !;
+    fn _exit(code: c_int) -> !;
+}
+
+/// The global allocator: libc's malloc (every block here is aligned to at most 16 bytes, which malloc gives).
+pub struct Libc;
+
+unsafe impl core::alloc::GlobalAlloc for Libc {
+    #[inline]
+    unsafe fn alloc(&self, l: core::alloc::Layout) -> *mut u8 {
+        if l.align() <= 16 {
+            return malloc(l.size()) as *mut u8;
+        }
+        let mut p: *mut c_void = core::ptr::null_mut();
+        if posix_memalign(&mut p, l.align(), l.size()) != 0 {
+            return core::ptr::null_mut();
+        }
+        p as *mut u8
+    }
+    #[inline]
+    unsafe fn alloc_zeroed(&self, l: core::alloc::Layout) -> *mut u8 {
+        if l.align() <= 16 {
+            return calloc(1, l.size()) as *mut u8;
+        }
+        let p = self.alloc(l);
+        if !p.is_null() {
+            core::ptr::write_bytes(p, 0, l.size());
+        }
+        p
+    }
+    #[inline]
+    unsafe fn dealloc(&self, p: *mut u8, _l: core::alloc::Layout) {
+        free(p as *mut c_void);
+    }
+    #[inline]
+    unsafe fn realloc(&self, p: *mut u8, l: core::alloc::Layout, new: usize) -> *mut u8 {
+        if l.align() <= 16 {
+            return realloc(p as *mut c_void, new) as *mut u8;
+        }
+        let q = self.alloc(core::alloc::Layout::from_size_align_unchecked(new, l.align()));
+        if !q.is_null() {
+            core::ptr::copy_nonoverlapping(p, q, l.size().min(new));
+            free(p as *mut c_void);
+        }
+        q
+    }
+}
+
+#[cfg(not(feature = "arena"))]
+#[global_allocator]
+static GLOBAL: Libc = Libc;
+
+/// A panic (a bug: an index out of range) ends the process; the harness then sees no answers.
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    unsafe { abort() }
+}
 
 extern "C" {
     fn open(path: *const c_char, flags: c_int, ...) -> c_int;
@@ -326,6 +394,10 @@ unsafe fn run() -> bool {
 #[no_mangle]
 pub unsafe extern "C" fn napi_register_module_v1(env: NapiEnv, exports: NapiValue) -> NapiValue {
     if run() {
+        // the answers are written and closed: nothing is left for Node to do, so the process ends here
+        #[cfg(not(feature = "noexit"))]
+        _exit(0);
+        #[allow(unreachable_code)]
         let mut t: NapiValue = core::ptr::null_mut();
         if napi_get_boolean(env, true, &mut t) == 0 && !t.is_null() {
             return t;

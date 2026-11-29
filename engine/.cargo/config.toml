@@ -3,3 +3,7 @@ target = "wasm32-unknown-unknown"
 
 [target.wasm32-unknown-unknown]
 rustflags = ["-C", "target-feature=+simd128,+bulk-memory"]
+
+# The native addon links no library (no libc, no libgcc_s): Node's own libc serves its calls when it loads.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-nostdlib"]

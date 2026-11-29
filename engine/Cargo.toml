@@ -12,6 +12,7 @@ path = "src/lib.rs"
 [features]
 prof = []
 arena = []
+noexit = []
 
 [profile.release]
 opt-level = 3

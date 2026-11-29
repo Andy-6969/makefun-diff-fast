@@ -13,7 +13,9 @@ far less CPU time.
 - `main.ts`: the program the harness runs. It loads `diff.node`, which reads `/input/cases.json` and writes
   `/output/answers.json` as it loads; if that addon cannot load here, `engine.cjs` does the same job in WebAssembly.
 - `diff.node`: the engine built for Linux x86-64 as a Node-API addon (`engine/src/lib.rs` + `engine/src/native.rs`,
-  `engine/build-native.sh`). It maps the input file instead of copying it and calls only libc's oldest functions.
+  `engine/build-native.sh`). It is built without std and linked with `-nostdlib`, so it needs no library and no
+  glibc version: its few libc calls (open, mmap, write, malloc…) bind to the libc Node itself runs on. It maps the
+  input file instead of copying it, and ends the process with `_exit(0)` once the answers are written.
 - `solve.js`: `run(input)` returns one case's patch, and `answerFile(in, out)` answers a whole file.
 - `engine.cjs`, `engine.wasm`: the same engine built for `wasm32-unknown-unknown` (SIMD128), and its loader.
 - `fallback.cjs`: the same answers in plain JavaScript. It handles any input the engine refuses: a JSON spelling

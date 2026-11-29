@@ -13,12 +13,19 @@
 // every point that can lie on a shortest script keeps its exact value and the script is the full search's.
 
 #![allow(clippy::missing_safety_doc)]
+// The native addon is built without std, so it links no libc of its own: the few libc functions it calls are
+// found in the Node process that loads it, whatever glibc (or musl) that is.
+#![cfg_attr(not(target_arch = "wasm32"), no_std)]
+
+extern crate alloc;
+use alloc::vec;
+use alloc::vec::Vec;
 
 #[cfg(target_arch = "wasm32")]
 use core::arch::wasm32::*;
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
-use std::alloc::{alloc as sys_alloc, Layout};
+use alloc::alloc::{alloc as sys_alloc, Layout};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
