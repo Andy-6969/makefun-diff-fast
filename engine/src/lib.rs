@@ -77,6 +77,10 @@ macro_rules! count {
 
 static mut OUT_PTR: *const u8 = core::ptr::null();
 static mut OUT_LEN: usize = 0;
+/// Set by the native host: writes answer bytes out as each case is done, so the buffer is reused case to case.
+pub static mut FLUSH: Option<unsafe fn(&[u8]) -> bool> = None;
+/// Set when bytes went out through FLUSH and the answers then had to be made again from the start.
+pub static mut FLUSH_RESET: bool = false;
 
 #[no_mangle]
 pub unsafe extern "C" fn alloc(n: usize) -> *mut u8 {
@@ -99,12 +103,14 @@ pub unsafe extern "C" fn solve(ptr: *const u8, len: usize) -> u32 {
     let buf = core::slice::from_raw_parts(ptr, len);
     let mut st = State::new();
     let mut out: Vec<u8> = Vec::with_capacity(len / 4 + 4096);
-    if solve_fast(buf, &mut st, &mut out) {
+    let mut flushed = false;
+    if solve_fast(buf, &mut st, &mut out, &mut flushed) {
         OUT_LEN = out.len();
         OUT_PTR = out.as_ptr();
         core::mem::forget(out);
         return 0;
     }
+    FLUSH_RESET = flushed;
     out.clear();
     let mut cases: Vec<((usize, usize), (usize, usize))> = Vec::new();
     tick!(tp);
@@ -133,7 +139,7 @@ pub unsafe extern "C" fn solve(ptr: *const u8, len: usize) -> u32 {
 /// Answers a cases.json laid out exactly as JSON.stringify writes the harness's cases ([{"id":"…","input":{"old":"…",
 /// "new":"…"}},…]), reading each case's strings in the same pass that cuts their lines. False, with out partly
 /// written, on any other layout: the caller then starts over with the general parser.
-unsafe fn solve_fast(buf: &[u8], st: &mut State, out: &mut Vec<u8>) -> bool {
+unsafe fn solve_fast(buf: &[u8], st: &mut State, out: &mut Vec<u8>, flushed: &mut bool) -> bool {
     const HEAD: &[u8] = b"{\"id\":\"";
     const INPUT: &[u8] = b"\",\"input\":{\"old\":\"";
     const TAIL: &[u8] = b"\"}}";
@@ -176,6 +182,13 @@ unsafe fn solve_fast(buf: &[u8], st: &mut State, out: &mut Vec<u8>) -> bool {
             return false;
         }
         out.push(b',');
+        if let Some(f) = FLUSH {
+            if !f(out) {
+                return false;
+            }
+            *flushed = true;
+            out.clear();
+        }
         i += 1;
     }
 }
@@ -386,6 +399,9 @@ struct State {
     keep_b: Vec<u8>,
     in_a: Vec<u8>,
     in_b: Vec<u8>,
+    // unique_chain's scratch per id (count, position in b): zero between uses
+    ucnt: Vec<u8>,
+    upos: Vec<u32>,
     uo: Vec<i32>,
     un: Vec<i32>,
     trace: Vec<i32>,
@@ -538,6 +554,8 @@ impl State {
             keep_b: Vec::new(),
             in_a: Vec::new(),
             in_b: Vec::new(),
+            ucnt: Vec::new(),
+            upos: Vec::new(),
             uo: Vec::new(),
             un: Vec::new(),
             trace: Vec::new(),
@@ -810,7 +828,11 @@ impl State {
         let chain = {
             // anchors over the whole texts; a cut needs the CUT_STABLE chain anchors on each side of it on its own
             // diagonal, and must lie inside the middle
-            let chain = unique_chain(&self.a, &self.b, nids);
+            if self.ucnt.len() < nids {
+                self.ucnt.resize(nids, 0);
+                self.upos.resize(nids, 0);
+            }
+            let chain = unique_chain(&self.a, &self.b, &mut self.ucnt, &mut self.upos);
             let s = CUT_STABLE;
             let w = CUT_SPAN as i64;
             let mut cut: Vec<(u32, u32)> = Vec::with_capacity(chain.len());
@@ -900,10 +922,14 @@ impl State {
             let d = self.search::<false>(&a, &b, n as i32, m as i32, i32::MAX);
             let _ = d;
         } else {
-            self.in_a.clear();
-            self.in_a.resize(nids, 0);
-            self.in_b.clear();
-            self.in_b.resize(nids, 0);
+            // in_a, in_b, ucnt are all zero between pieces (each piece clears what it set), so a piece costs its
+            // own lines, never a pass over every id
+            if self.in_a.len() < nids {
+                self.in_a.resize(nids, 0);
+                self.in_b.resize(nids, 0);
+                self.ucnt.resize(nids, 0);
+                self.upos.resize(nids, 0);
+            }
             for &x in &a[..n] {
                 self.in_a[x as usize] = 1;
             }
@@ -920,8 +946,14 @@ impl State {
             for i in (0..m).rev() {
                 self.un[i] = self.un[i + 1] + (self.in_a[b[i] as usize] ^ 1) as i32;
             }
+            for &x in &a[..n] {
+                self.in_a[x as usize] = 0;
+            }
+            for &x in &b[..m] {
+                self.in_b[x as usize] = 0;
+            }
             tick!(t2);
-            let ub = upper_bound(&a[..n], &b[..m], nids);
+            let ub = upper_bound(&a[..n], &b[..m], &mut self.ucnt, &mut self.upos);
             add!(2, t2);
             tick!(t3);
             let mut d = self.search::<true>(&a, &b, n as i32, m as i32, ub);
@@ -1205,10 +1237,9 @@ fn line(out: &mut Vec<u8>, op: u8, buf: &[u8], starts: &[u32], nls: &[u8], i: us
 /// matched along their longest increasing run (patience), and each gap between two matched lines is measured by an
 /// exact Myers search of its own.
 /// The pairs (i, j) of lines that occur once in a and once in b, on their longest increasing run, in order.
-fn unique_chain(a: &[u32], b: &[u32], nids: usize) -> Vec<(u32, u32)> {
+/// cnt (all zero, one per id) and pos_b (one per id) are scratch; cnt is left all zero again.
+fn unique_chain(a: &[u32], b: &[u32], cnt: &mut [u8], pos_b: &mut [u32]) -> Vec<(u32, u32)> {
     // per id: (count in a, saturating at 2) | (count in b) << 2, and its position in b
-    let mut cnt = vec![0u8; nids];
-    let mut pos_b = vec![0u32; nids];
     let mut anc: Vec<(u32, u32)> = Vec::with_capacity(a.len() / 2 + 1);
     unsafe {
         let c = cnt.as_mut_ptr();
@@ -1230,6 +1261,10 @@ fn unique_chain(a: &[u32], b: &[u32], nids: usize) -> Vec<(u32, u32)> {
             if *c.add(x as usize) == 5 {
                 anc.push((i as u32, *pos_b.get_unchecked(x as usize)));
             }
+            *c.add(x as usize) = 0;
+        }
+        for &x in b {
+            *c.add(x as usize) = 0;
         }
     }
     // longest strictly increasing run of j (patience: the first tail not below j is replaced)
@@ -1280,8 +1315,8 @@ fn unique_chain(a: &[u32], b: &[u32], nids: usize) -> Vec<(u32, u32)> {
     chain
 }
 
-fn upper_bound(a: &[u32], b: &[u32], nids: usize) -> i32 {
-    let chain = unique_chain(a, b, nids);
+fn upper_bound(a: &[u32], b: &[u32], cnt: &mut [u8], pos_b: &mut [u32]) -> i32 {
+    let chain = unique_chain(a, b, cnt, pos_b);
     let mut total: i64 = 0;
     let (mut pi, mut pj) = (0usize, 0usize);
     let mut v: Vec<i32> = Vec::new();

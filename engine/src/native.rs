@@ -17,6 +17,7 @@ extern "C" {
     fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize;
     fn write(fd: c_int, buf: *const c_void, n: usize) -> isize;
     fn lseek(fd: c_int, off: i64, whence: c_int) -> i64;
+    fn ftruncate(fd: c_int, len: i64) -> c_int;
     fn close(fd: c_int) -> c_int;
     fn getenv(name: *const c_char) -> *const c_char;
     fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
@@ -28,6 +29,17 @@ extern "C" {
     fn clock_gettime(clk: c_int, ts: *mut [i64; 2]) -> c_int;
 }
 
+/// Minor page faults so far (profiling builds only).
+#[cfg(feature = "prof")]
+pub unsafe fn faults() -> f64 {
+    extern "C" {
+        fn getrusage(who: c_int, r: *mut [i64; 18]) -> c_int;
+    }
+    let mut r = [0i64; 18];
+    getrusage(0, &mut r);
+    r[8] as f64
+}
+
 /// Thread CPU time in ms (profiling builds only).
 #[cfg(feature = "prof")]
 pub unsafe fn now_ms() -> f64 {
@@ -37,13 +49,13 @@ pub unsafe fn now_ms() -> f64 {
 }
 
 #[cfg(feature = "prof")]
-unsafe fn report(t: &[f64]) {
+unsafe fn report(t: &[f64], f: &[f64]) {
     extern "C" {
         fn dprintf(fd: c_int, fmt: *const c_char, ...) -> c_int;
     }
     let fmt = b"read %.2f solve %.2f write %.2f | lines %.2f %.2f chain %.2f search %.2f (ub %.2f srch %.2f) emit %.2f parse %.2f | pieces %.0f large %.0f nm %.0f d %.0f ub %.0f\n\0";
     let p = &crate::PROF;
-    dprintf(2, fmt.as_ptr() as *const c_char, t[1] - t[0], t[2] - t[1], t[3] - t[2], p[11], p[12], p[9], p[10], p[2], p[3], p[1], p[4], p[8], p[5], p[6], p[7], p[14]);
+    dprintf(2, fmt.as_ptr() as *const c_char, t[1] - t[0], t[2] - t[1], t[3] - t[2], p[11], p[12], p[9], p[10], p[2], p[3], p[1], p[4], f[1] - f[0], f[2] - f[1], f[3] - f[2]);
 }
 
 const O_RDONLY: c_int = 0;
@@ -203,9 +215,29 @@ unsafe fn path(var: &[u8], default: &[u8], file: &[u8]) -> Vec<u8> {
     p
 }
 
+static mut OUT_FD: c_int = -1;
+
+unsafe fn write_all(fd: c_int, bytes: &[u8]) -> bool {
+    let mut put = 0usize;
+    while put < bytes.len() {
+        let r = write(fd, bytes.as_ptr().add(put) as *const c_void, bytes.len() - put);
+        if r <= 0 {
+            return false;
+        }
+        put += r as usize;
+    }
+    true
+}
+
+unsafe fn flush(bytes: &[u8]) -> bool {
+    write_all(OUT_FD, bytes)
+}
+
 unsafe fn run() -> bool {
     #[cfg(feature = "prof")]
     let mut t = [now_ms(), 0.0, 0.0, 0.0];
+    #[cfg(feature = "prof")]
+    let mut f = [faults(), 0.0, 0.0, 0.0];
     let inp = path(b"MAKEFUN_INPUT_DIR\0", b"/input", b"cases.json");
     let fd = open(inp.as_ptr() as *const c_char, O_RDONLY);
     if fd < 0 {
@@ -235,33 +267,39 @@ unsafe fn run() -> bool {
     #[cfg(feature = "prof")]
     {
         t[1] = now_ms();
+        f[1] = faults();
     }
-    if crate::solve(buf, size) != 0 {
-        return false;
-    }
-    #[cfg(feature = "prof")]
-    {
-        t[2] = now_ms();
-    }
-    let (op, ol) = (crate::out_ptr(), crate::out_len());
     let outp = path(b"MAKEFUN_OUTPUT_DIR\0", b"/output", b"answers.json");
     let fd = open(outp.as_ptr() as *const c_char, O_WRONLY | O_CREAT | O_TRUNC, 0o644 as c_int);
     if fd < 0 {
         return false;
     }
-    let mut put = 0usize;
-    while put < ol {
-        let r = write(fd, op.add(put) as *const c_void, ol - put);
-        if r <= 0 {
-            close(fd);
-            return false;
-        }
-        put += r as usize;
+    // each case's answer goes out as soon as it is made, so the answer buffer's pages are reused
+    OUT_FD = fd;
+    crate::FLUSH = Some(flush);
+    if crate::solve(buf, size) != 0 {
+        close(fd);
+        return false;
+    }
+    #[cfg(feature = "prof")]
+    {
+        t[2] = now_ms();
+        f[2] = faults();
+    }
+    if crate::FLUSH_RESET && (ftruncate(fd, 0) != 0 || lseek(fd, 0, SEEK_SET) != 0) {
+        close(fd);
+        return false;
+    }
+    let (op, ol) = (crate::out_ptr(), crate::out_len());
+    if !write_all(fd, core::slice::from_raw_parts(op, ol)) {
+        close(fd);
+        return false;
     }
     #[cfg(feature = "prof")]
     {
         t[3] = now_ms();
-        report(&t);
+        f[3] = faults();
+        report(&t, &f);
     }
     close(fd) == 0
 }
