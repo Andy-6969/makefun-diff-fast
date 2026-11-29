@@ -53,9 +53,9 @@ unsafe fn report(t: &[f64], f: &[f64]) {
     extern "C" {
         fn dprintf(fd: c_int, fmt: *const c_char, ...) -> c_int;
     }
-    let fmt = b"read %.2f solve %.2f write %.2f | lines %.2f %.2f chain %.2f search %.2f (ub %.2f srch %.2f) emit %.2f parse %.2f | pieces %.0f large %.0f nm %.0f d %.0f ub %.0f\n\0";
+    let fmt = b"read %.2f solve %.2f write %.2f | old %.2f new %.2f chain %.2f search %.2f ub %.2f srch %.2f emit %.2f arena %.0f | fread %.0f fsolve %.0f fwrite %.0f\n\0";
     let p = &crate::PROF;
-    dprintf(2, fmt.as_ptr() as *const c_char, t[1] - t[0], t[2] - t[1], t[3] - t[2], p[11], p[12], p[9], p[10], p[2], p[3], p[1], p[4], f[1] - f[0], f[2] - f[1], f[3] - f[2]);
+    dprintf(2, fmt.as_ptr() as *const c_char, t[1] - t[0], t[2] - t[1], t[3] - t[2], p[11], p[12], p[9], p[10], p[2], p[3], p[1], arena_used() as f64, f[1] - f[0], f[2] - f[1], f[3] - f[2]);
 }
 
 const O_RDONLY: c_int = 0;
@@ -131,14 +131,34 @@ pub unsafe fn arena_used() -> usize {
 
 pub struct Arena;
 
+/// Free blocks per size class (class c holds blocks of 1 << c bytes), each block's first word linking the next.
+static mut FREE: [usize; 64] = [0; 64];
+
+/// The class of a block that holds n bytes (aligned to `align`): a power of two, at least 16 and at least align.
+#[inline(always)]
+fn class_of(n: usize, align: usize) -> usize {
+    let n = n.max(16).max(align);
+    (usize::BITS - (n - 1).leading_zeros()) as usize
+}
+
+// Blocks are powers of two from 16 bytes up, carved from the arena in order and kept on a free list per size once
+// freed, so a case reuses the blocks of the one before it and the arena stays near the largest live set.
 unsafe impl GlobalAlloc for Arena {
     #[inline]
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        let c = class_of(l.size(), l.align());
+        let head = FREE[c];
+        if head != 0 {
+            FREE[c] = *(head as *const usize);
+            return head as *mut u8;
+        }
         if BASE == 0 && !arena_init(0) {
             return core::ptr::null_mut();
         }
-        let p = (CUR + l.align() - 1) & !(l.align() - 1);
-        let e = p + l.size();
+        let size = 1usize << c;
+        let align = size.min(4096).max(l.align());
+        let p = (CUR + align - 1) & !(align - 1);
+        let e = p + size;
         if e > END {
             return core::ptr::null_mut();
         }
@@ -159,22 +179,19 @@ unsafe impl GlobalAlloc for Arena {
     }
     #[inline]
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        if p as usize + l.size() == CUR {
-            CUR = p as usize;
-        }
+        let c = class_of(l.size(), l.align());
+        *(p as *mut usize) = FREE[c];
+        FREE[c] = p as usize;
     }
     #[inline]
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
-        if p as usize + l.size() == CUR && p as usize + new <= END {
-            CUR = p as usize + new;
-            if CUR > ZERO {
-                ZERO = CUR;
-            }
+        if class_of(new, l.align()) == class_of(l.size(), l.align()) {
             return p;
         }
         let q = self.alloc(Layout::from_size_align_unchecked(new, l.align()));
         if !q.is_null() {
             core::ptr::copy_nonoverlapping(p, q, l.size().min(new));
+            self.dealloc(p, l);
         }
         q
     }

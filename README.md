@@ -25,9 +25,11 @@ far less CPU time.
 1. **Bytes, not strings.** The engine scans the JSON file itself. A JSON string's escaped bytes stand for one string
    only, and `JSON.stringify` writes one spelling for each string. So two lines are equal exactly when their escaped
    bytes are equal, and a line's bytes can be copied into the answer unchanged. Lines end at each `\n` escape. The
-   scan finds backslashes and quotes 16 bytes at a time.
-2. **Line ids.** Each line is hashed into a table, and equal lines share an id. A line of the new text is first
-   checked against the old line that its predecessor's match points to, so most new lines are never hashed.
+   scan finds backslashes and quotes 16 bytes at a time. When the file is laid out as `JSON.stringify` writes it,
+   the same scan that cuts a string's lines also finds its closing quote, so the file is read once.
+2. **Line ids.** Each old line is hashed into a table, and equal lines share an id. The new text is compared with
+   the old text from the line its last match predicts, 16 bytes at a time, and every whole old line inside the equal
+   run is taken at once, so most new lines are neither scanned nor hashed.
 3. **The edit script.** The rule is makefun-diff's: keep the common prefix, then the common suffix, then run Myers's
    greedy search, preferring the deletion on ties.
    - The middle part is cut at anchors. An anchor is a line found exactly once in each text, on the longest
@@ -37,9 +39,11 @@ far less CPU time.
    - The greedy search runs on each piece between two anchors, starting from that piece's own start.
    - A large piece is searched with pruning. A point is dropped when its edit count, plus a lower bound on the edits
      it still needs, is more than an upper bound on the script's length. The lower bound counts the lines only one
-     side has, plus the imbalance of the rest. The upper bound comes from a patience diff.
+     side has, plus the imbalance of the rest. The upper bound is the length of the script that keeps the anchor run's
+     pairs inside the piece and solves each gap between them exactly; on the drawn cases it equals the shortest.
 4. **The patch.** The engine writes hunks with 3 lines of context, merging change runs that are at most 6 kept lines
-   apart, exactly as the header of `makefun-diff`'s `index.js` describes.
+   apart, exactly as the header of `makefun-diff`'s `index.js` describes. Each case's answer goes to the file as soon
+   as it is made, so one buffer's pages serve every case.
 
 The pruning is exact. A point on a shortest script is never dropped, and the point each one extends is also on a
 shortest script, so every point that the result depends on keeps its true value. The cuts are exact whenever each

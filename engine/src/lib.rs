@@ -372,7 +372,8 @@ fn parse_cases(b: &[u8], out: &mut Vec<((usize, usize), (usize, usize))>) -> boo
 
 // ---------------------------------------------------------------- lines and their ids
 
-const TB: usize = 1 << 17;
+/// Hash table slots to start with (doubled when half full): 512 KiB, enough for the drawn cases' distinct lines.
+const TB: usize = 1 << 16;
 /// Chain anchors a cut needs on each side of it, all on its own diagonal.
 const CUT_STABLE: usize = 8;
 /// Old lines on each side of a cut with no chain anchor of another diagonal.
@@ -411,6 +412,14 @@ struct State {
     // per id: its line in the old text when it has exactly one there, else u32::MAX; the predicted old line
     id_pos: Vec<u32>,
     pred: usize,
+    // the whole texts' unique-line chain (every pair, not only the cuts): large pieces take their upper bound from it
+    gchain: Vec<(u32, u32)>,
+    gv: Vec<i32>,
+    // global_chain's scratch
+    ganc: Vec<(u32, u32)>,
+    gtails: Vec<u32>,
+    gtail_j: Vec<u32>,
+    gprev: Vec<u32>,
 }
 
 #[inline(always)]
@@ -436,6 +445,73 @@ unsafe fn hash_at(buf: *const u8, s: usize, e: usize) -> u32 {
     h ^= h >> 32;
     h = h.wrapping_mul(0xD6E8_FEB8_6659_FD93);
     (h >> 32) as u32
+}
+
+/// How many ids from p and from q are equal before the first that differs. The arrays end in sentinels that
+/// differ (and SNAKE_PAD more past them), so the run always ends, and the 4-wide loads stay inside them.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn snake(p: *const u32, q: *const u32) -> i32 {
+    // most snakes off the best diagonals end at once: one scalar compare first
+    if *p != *q {
+        return 0;
+    }
+    let mut k = 1usize;
+    loop {
+        let x = _mm_loadu_si128(p.add(k) as *const __m128i);
+        let y = _mm_loadu_si128(q.add(k) as *const __m128i);
+        let m = !(_mm_movemask_epi8(_mm_cmpeq_epi32(x, y)) as u32) & 0xffff;
+        if m != 0 {
+            return (k + (m.trailing_zeros() as usize >> 2)) as i32;
+        }
+        k += 4;
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+unsafe fn snake(p: *const u32, q: *const u32) -> i32 {
+    let mut k = 0usize;
+    while *p.add(k) == *q.add(k) {
+        k += 1;
+    }
+    k as i32
+}
+
+/// Entries past each sentinel, so snake's 4-wide loads never read outside the arrays.
+const SNAKE_PAD: usize = 3;
+
+/// How many bytes from s1 and from s2 are equal, at most lim (may read 15 bytes past either run; the host pads).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn common_len(buf: *const u8, s1: usize, s2: usize, lim: usize) -> usize {
+    let (p, q) = (buf.add(s1), buf.add(s2));
+    let mut k = 0usize;
+    while k < lim {
+        let x = _mm_loadu_si128(p.add(k) as *const __m128i);
+        let y = _mm_loadu_si128(q.add(k) as *const __m128i);
+        let m = !(_mm_movemask_epi8(_mm_cmpeq_epi8(x, y)) as u32) & 0xffff;
+        if m != 0 {
+            return (k + m.trailing_zeros() as usize).min(lim);
+        }
+        k += 16;
+    }
+    lim
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+unsafe fn common_len(buf: *const u8, s1: usize, s2: usize, lim: usize) -> usize {
+    let (p, q) = (buf.add(s1), buf.add(s2));
+    let mut k = 0usize;
+    while k < lim {
+        let d = rd64(p.add(k)) ^ rd64(q.add(k));
+        if d != 0 {
+            return (k + (d.trailing_zeros() >> 3) as usize).min(lim);
+        }
+        k += 8;
+    }
+    lim
 }
 
 /// Whether buf[s1..s1+n) equals buf[s2..s2+n).
@@ -564,6 +640,12 @@ impl State {
             sb: Vec::new(),
             id_pos: Vec::new(),
             pred: 0,
+            gchain: Vec::new(),
+            gv: Vec::new(),
+            ganc: Vec::new(),
+            gtails: Vec::new(),
+            gtail_j: Vec::new(),
+            gprev: Vec::new(),
         }
     }
 
@@ -590,16 +672,29 @@ impl State {
                 // A new line equal to the old line the prediction names, newline included, needs no scan: equal
                 // bytes from a token boundary are the same tokens.
                 if which == 1 && i == ls {
+                    // Bulk: the bytes from here equal to the old text's from the predicted line, as far as they go
+                    // (16 at a time), and every whole old line inside that run is taken at once, in order.
                     let p = self.pred;
-                    if p < self.a.len() && *self.a_nl.get_unchecked(p) == 1 {
+                    let na = self.a.len();
+                    if p < na && *self.a_nl.get_unchecked(p) == 1 {
                         let s2 = *self.a_s.get_unchecked(p) as usize;
-                        let len = *self.a_s.get_unchecked(p + 1) as usize - s2;
-                        if ls + len <= e && same(bp, s2, ls, len) {
-                            self.pred = p + 1;
-                            ids.push(*self.a.get_unchecked(p));
-                            starts.push(ls as u32);
-                            nls.push(1);
-                            ls += len;
+                        let oend = *self.a_s.get_unchecked(na) as usize;
+                        let lim = (oend - s2).min(e - ls);
+                        let eq = common_len(bp, s2, ls, lim);
+                        let mut q = p;
+                        while q < na
+                            && *self.a_s.get_unchecked(q + 1) as usize - s2 <= eq
+                            && *self.a_nl.get_unchecked(q) == 1
+                        {
+                            q += 1;
+                        }
+                        if q > p {
+                            ids.extend_from_slice(self.a.get_unchecked(p..q));
+                            nls.extend_from_slice(self.a_nl.get_unchecked(p..q));
+                            let delta = ls.wrapping_sub(s2) as u32;
+                            starts.extend(self.a_s.get_unchecked(p..q).iter().map(|&x| x.wrapping_add(delta)));
+                            self.pred = q;
+                            ls += *self.a_s.get_unchecked(q) as usize - s2;
                             i = ls;
                             continue;
                         }
@@ -832,7 +927,9 @@ impl State {
                 self.ucnt.resize(nids, 0);
                 self.upos.resize(nids, 0);
             }
-            let chain = unique_chain(&self.a, &self.b, &mut self.ucnt, &mut self.upos);
+            tick!(tg);
+            let chain = self.global_chain();
+            add!(15, tg);
             let s = CUT_STABLE;
             let w = CUT_SPAN as i64;
             let mut cut: Vec<(u32, u32)> = Vec::with_capacity(chain.len());
@@ -873,6 +970,7 @@ impl State {
                 }
                 t0 = t1 + 1;
             }
+            self.gchain = chain;
             cut
         };
         add!(9, t9);
@@ -888,6 +986,34 @@ impl State {
         }
         self.solve_range(p + pi, p + pj, nn - pi, mm - pj, nids);
         add!(10, t10);
+    }
+
+    /// unique_chain(a, b) for the whole texts, the same pairs in the same order, in fewer passes: id_pos already says
+    /// which old lines are their id's only one, so only the new text is counted. ucnt (zero on entry) is left zero.
+    fn global_chain(&mut self) -> Vec<(u32, u32)> {
+        let mut anc = core::mem::take(&mut self.ganc);
+        anc.clear();
+        unsafe {
+            let c = self.ucnt.as_mut_ptr();
+            let pos = self.upos.as_mut_ptr();
+            for (j, &x) in self.b.iter().enumerate() {
+                let p = c.add(x as usize);
+                *p = (*p).saturating_add(1);
+                *pos.add(x as usize) = j as u32;
+            }
+            let idp = self.id_pos.as_ptr();
+            for (i, &x) in self.a.iter().enumerate() {
+                if *idp.add(x as usize) == i as u32 && *c.add(x as usize) == 1 {
+                    anc.push((i as u32, *pos.add(x as usize)));
+                }
+            }
+            for &x in self.b.iter() {
+                *c.add(x as usize) = 0;
+            }
+        }
+        let chain = lis_chain(&anc, &mut self.gtails, &mut self.gtail_j, &mut self.gprev);
+        self.ganc = anc;
+        chain
     }
 
     /// The greedy search's edit script of a[pa..pa+n] into b[pb..pb+m], from its own start: marks the kept lines.
@@ -918,6 +1044,10 @@ impl State {
         b.clear();
         b.extend_from_slice(&self.b[pb..pb + m]);
         b.push(u32::MAX - 1);
+        for _ in 0..SNAKE_PAD {
+            a.push(u32::MAX);
+            b.push(u32::MAX - 1);
+        }
         if n + m <= SMALL_PIECE {
             let d = self.search::<false>(&a, &b, n as i32, m as i32, i32::MAX);
             let _ = d;
@@ -953,7 +1083,11 @@ impl State {
                 self.in_b[x as usize] = 0;
             }
             tick!(t2);
-            let ub = upper_bound(&a[..n], &b[..m], &mut self.ucnt, &mut self.upos);
+            let ub = if GLOBAL_UB {
+                chain_bound(&self.gchain, &a[..n], &b[..m], pa, pb, &mut self.gv)
+            } else {
+                upper_bound(&a[..n], &b[..m], &mut self.ucnt, &mut self.upos)
+            };
             add!(2, t2);
             tick!(t3);
             let mut d = self.search::<true>(&a, &b, n as i32, m as i32, ub);
@@ -1037,10 +1171,9 @@ impl State {
                         continue;
                     }
                     let mut ny = nx - k;
-                    while *a.get_unchecked(nx as usize) == *b.get_unchecked(ny as usize) {
-                        nx += 1;
-                        ny += 1;
-                    }
+                    let run = snake(a.as_ptr().add(nx as usize), b.as_ptr().add(ny as usize));
+                    nx += run;
+                    ny += run;
                     if nx >= n && ny >= m {
                         *row.add(i) = nx;
                         rows.push((nb as u32, lo, cnt as u32));
@@ -1139,7 +1272,16 @@ impl State {
         let mut ch: Vec<[u32; 4]> = Vec::with_capacity(2048);
         let (mut i, mut j) = (0usize, 0usize);
         let (mut deleted, mut inserted) = (0usize, 0usize);
+        const ONES: u64 = 0x0101_0101_0101_0101;
         while i < n || j < m {
+            // 8 kept lines on both sides at a time
+            while i + 8 <= n && j + 8 <= m && unsafe { rd64(ka.as_ptr().add(i)) & rd64(kb.as_ptr().add(j)) } == ONES {
+                i += 8;
+                j += 8;
+            }
+            if i >= n && j >= m {
+                break;
+            }
             if i < n && j < m && ka[i] != 0 && kb[j] != 0 {
                 i += 1;
                 j += 1;
@@ -1226,10 +1368,20 @@ impl State {
 
 #[inline(always)]
 fn line(out: &mut Vec<u8>, op: u8, buf: &[u8], starts: &[u32], nls: &[u8], i: usize) {
-    out.push(op);
-    out.extend_from_slice(&buf[starts[i] as usize..starts[i + 1] as usize]);
-    if nls[i] == 0 {
-        out.extend_from_slice(b"\\n%\\n");
+    unsafe {
+        let s = *starts.get_unchecked(i) as usize;
+        let len = *starts.get_unchecked(i + 1) as usize - s;
+        out.reserve(len + 8);
+        let at = out.len();
+        let d = out.as_mut_ptr().add(at);
+        *d = op;
+        core::ptr::copy_nonoverlapping(buf.as_ptr().add(s), d.add(1), len);
+        let mut w = at + 1 + len;
+        if *nls.get_unchecked(i) == 0 {
+            core::ptr::copy_nonoverlapping(b"\\n%\\n".as_ptr(), d.add(1 + len), 5);
+            w += 5;
+        }
+        out.set_len(w);
     }
 }
 
@@ -1267,11 +1419,19 @@ fn unique_chain(a: &[u32], b: &[u32], cnt: &mut [u8], pos_b: &mut [u32]) -> Vec<
             *c.add(x as usize) = 0;
         }
     }
-    // longest strictly increasing run of j (patience: the first tail not below j is replaced)
+    lis_chain(&anc, &mut Vec::new(), &mut Vec::new(), &mut Vec::new())
+}
+
+/// The longest strictly increasing run of j among the pairs (in old order), as patience finds it: the first tail
+/// not below j is replaced. tails, tail_j and prev are scratch.
+fn lis_chain(anc: &[(u32, u32)], tails: &mut Vec<u32>, tail_j: &mut Vec<u32>, prev: &mut Vec<u32>) -> Vec<(u32, u32)> {
     let na = anc.len();
-    let mut tails: Vec<u32> = Vec::with_capacity(na); // index into anc
-    let mut tail_j: Vec<u32> = Vec::with_capacity(na);
-    let mut prev: Vec<u32> = vec![u32::MAX; na];
+    tails.clear();
+    tail_j.clear();
+    tails.reserve(na);
+    tail_j.reserve(na);
+    prev.clear();
+    prev.resize(na, u32::MAX);
     unsafe {
         for t in 0..na {
             let j = anc.get_unchecked(t).1;
@@ -1315,8 +1475,36 @@ fn unique_chain(a: &[u32], b: &[u32], cnt: &mut [u8], pos_b: &mut [u32]) -> Vec<
     chain
 }
 
+/// Large pieces take their upper bound from the whole texts' chain (true) or a chain of their own (false).
+const GLOBAL_UB: bool = true;
+
+/// The length of an edit script of a piece (a = old lines from pa, b = new lines from pb): the whole texts' chain
+/// pairs that fall inside the piece are matched (they are in increasing order in both texts, so they are a common
+/// subsequence), and each gap between two is measured by an exact Myers search. An upper bound on the shortest.
+fn chain_bound(chain: &[(u32, u32)], a: &[u32], b: &[u32], pa: usize, pb: usize, v: &mut Vec<i32>) -> i32 {
+    let (n, m) = (a.len(), b.len());
+    let lo = chain.partition_point(|&(i, _)| (i as usize) < pa);
+    let hi = chain.partition_point(|&(i, _)| (i as usize) < pa + n);
+    let mut total: i64 = 0;
+    let (mut pi, mut pj) = (0usize, 0usize);
+    for &(i, j) in &chain[lo..hi] {
+        let (i, j) = (i as usize - pa, j as usize);
+        if j < pb + pj || j >= pb + m {
+            continue;
+        }
+        let j = j - pb;
+        total += gap_dist(&a[pi..i], &b[pj..j], v) as i64;
+        pi = i + 1;
+        pj = j + 1;
+    }
+    total += gap_dist(&a[pi..n], &b[pj..m], v) as i64;
+    total.min(i32::MAX as i64 - 1) as i32
+}
+
 fn upper_bound(a: &[u32], b: &[u32], cnt: &mut [u8], pos_b: &mut [u32]) -> i32 {
+    tick!(tu);
     let chain = unique_chain(a, b, cnt, pos_b);
+    add!(15, tu);
     let mut total: i64 = 0;
     let (mut pi, mut pj) = (0usize, 0usize);
     let mut v: Vec<i32> = Vec::new();
