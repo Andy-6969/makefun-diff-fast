@@ -41,9 +41,9 @@ unsafe fn report(t: &[f64]) {
     extern "C" {
         fn dprintf(fd: c_int, fmt: *const c_char, ...) -> c_int;
     }
-    let fmt = b"read %.2f solve %.2f write %.2f | lines %.2f %.2f chain %.2f search %.2f emit %.2f\n\0";
+    let fmt = b"read %.2f solve %.2f write %.2f | lines %.2f %.2f chain %.2f search %.2f (ub %.2f srch %.2f) emit %.2f parse %.2f | pieces %.0f large %.0f nm %.0f d %.0f ub %.0f\n\0";
     let p = &crate::PROF;
-    dprintf(2, fmt.as_ptr() as *const c_char, t[1] - t[0], t[2] - t[1], t[3] - t[2], p[11], p[12], p[9], p[10], p[1]);
+    dprintf(2, fmt.as_ptr() as *const c_char, t[1] - t[0], t[2] - t[1], t[3] - t[2], p[11], p[12], p[9], p[10], p[2], p[3], p[1], p[4], p[8], p[5], p[6], p[7], p[14]);
 }
 
 const O_RDONLY: c_int = 0;
@@ -56,8 +56,133 @@ const MAP_PRIVATE: c_int = 0x02;
 const MAP_FIXED: c_int = 0x10;
 const MAP_ANONYMOUS: c_int = 0x20;
 const MAP_POPULATE: c_int = 0x8000;
+const MAP_NORESERVE: c_int = 0x4000;
+/// Arena bytes populated up front per 2 input bytes (tuned on drawn cases; pages past it fault in as usual).
+const HOT_PER_2_BYTES: usize = 1;
 const SEEK_SET: c_int = 0;
 const SEEK_END: c_int = 2;
+
+// ---------------------------------------------------------------- memory: one arena, mapped and faulted in at once
+//
+// Every allocation comes from one anonymous mapping, bumped forward. Its first ARENA_HOT bytes are populated by the
+// kernel in the one mmap call (MAP_POPULATE), so the run takes almost no page faults, each of which costs far more
+// than the zeroing in a sandboxed kernel. Freeing the latest block steps the bump back; any other free is a no-op.
+// Memory above `ZERO` (the highest the bump has reached) is still the kernel's zeroes, so zeroed allocations there
+// skip the memset.
+
+use core::alloc::{GlobalAlloc, Layout};
+
+const ARENA_SIZE: usize = 768 << 20;
+static mut BASE: usize = 0;
+static mut CUR: usize = 0;
+static mut END: usize = 0;
+static mut ZERO: usize = 0;
+
+/// Maps the arena (reserved, not committed) and populates its first `hot` bytes.
+unsafe fn arena_init(hot: usize) -> bool {
+    let p = mmap(core::ptr::null_mut(), ARENA_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if p as isize == -1 {
+        return false;
+    }
+    let hot = (hot.min(ARENA_SIZE) + 4095) & !4095;
+    if hot > 0 {
+        let q = mmap(p, hot, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_POPULATE, -1, 0);
+        if q != p {
+            return false;
+        }
+    }
+    BASE = p as usize;
+    CUR = BASE;
+    ZERO = BASE;
+    END = BASE + ARENA_SIZE;
+    true
+}
+
+/// Populates the `n` arena bytes above the highest point the bump has reached (still untouched, so remapping them
+/// loses nothing).
+#[cfg(feature = "arena")]
+unsafe fn arena_populate(n: usize) {
+    if BASE == 0 && !arena_init(0) {
+        return;
+    }
+    let s = (ZERO + 4095) & !4095;
+    let n = ((n + 4095) & !4095).min(END - s);
+    if n > 0 {
+        mmap(s as *mut c_void, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_POPULATE, -1, 0);
+    }
+}
+
+#[cfg(feature = "prof")]
+pub unsafe fn arena_used() -> usize {
+    ZERO - BASE
+}
+
+pub struct Arena;
+
+unsafe impl GlobalAlloc for Arena {
+    #[inline]
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        if BASE == 0 && !arena_init(0) {
+            return core::ptr::null_mut();
+        }
+        let p = (CUR + l.align() - 1) & !(l.align() - 1);
+        let e = p + l.size();
+        if e > END {
+            return core::ptr::null_mut();
+        }
+        CUR = e;
+        if e > ZERO {
+            ZERO = e;
+        }
+        p as *mut u8
+    }
+    #[inline]
+    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        let z = ZERO;
+        let p = self.alloc(l);
+        if !p.is_null() && (p as usize) < z {
+            core::ptr::write_bytes(p, 0, (z - p as usize).min(l.size()));
+        }
+        p
+    }
+    #[inline]
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        if p as usize + l.size() == CUR {
+            CUR = p as usize;
+        }
+    }
+    #[inline]
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
+        if p as usize + l.size() == CUR && p as usize + new <= END {
+            CUR = p as usize + new;
+            if CUR > ZERO {
+                ZERO = CUR;
+            }
+            return p;
+        }
+        let q = self.alloc(Layout::from_size_align_unchecked(new, l.align()));
+        if !q.is_null() {
+            core::ptr::copy_nonoverlapping(p, q, l.size().min(new));
+        }
+        q
+    }
+}
+
+#[cfg(feature = "arena")]
+#[global_allocator]
+static GLOBAL: Arena = Arena;
+
+/// Without the arena: glibc's malloc, told to keep freed memory (no mmap per large block, no trimming), so each
+/// case reuses the pages the one before it faulted in.
+#[cfg(not(feature = "arena"))]
+unsafe fn arena_populate(_n: usize) {
+    extern "C" {
+        fn mallopt(param: c_int, value: c_int) -> c_int;
+    }
+    mallopt(-3, 1 << 30); // M_MMAP_THRESHOLD
+    mallopt(-1, 1 << 30); // M_TRIM_THRESHOLD
+    mallopt(-2, 4 << 20); // M_TOP_PAD
+}
 
 /// `dir` (from env var `var`, else `default`) joined with `file`, as a NUL-terminated path.
 unsafe fn path(var: &[u8], default: &[u8], file: &[u8]) -> Vec<u8> {
@@ -92,6 +217,7 @@ unsafe fn run() -> bool {
         return false;
     }
     let size = size as usize;
+    arena_populate(size / 2 * HOT_PER_2_BYTES);
     // The file is mapped, not copied: a zeroed anonymous span one page longer than the file, with the file mapped
     // over its start, so the 16 bytes past the end that the scans may read are always mapped and zero.
     let span = (size + 4096 + 4095) & !4095;

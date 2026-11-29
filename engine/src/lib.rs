@@ -97,12 +97,21 @@ pub unsafe extern "C" fn out_len() -> usize {
 #[no_mangle]
 pub unsafe extern "C" fn solve(ptr: *const u8, len: usize) -> u32 {
     let buf = core::slice::from_raw_parts(ptr, len);
+    let mut st = State::new();
+    let mut out: Vec<u8> = Vec::with_capacity(len / 4 + 4096);
+    if solve_fast(buf, &mut st, &mut out) {
+        OUT_LEN = out.len();
+        OUT_PTR = out.as_ptr();
+        core::mem::forget(out);
+        return 0;
+    }
+    out.clear();
     let mut cases: Vec<((usize, usize), (usize, usize))> = Vec::new();
+    tick!(tp);
     if !parse_cases(buf, &mut cases) {
         return 1;
     }
-    let mut out: Vec<u8> = Vec::with_capacity(cases.len() * 600_000 + 16);
-    let mut st = State::new();
+    add!(4, tp);
     out.push(b'[');
     for (ci, &(o, nw)) in cases.iter().enumerate() {
         if ci > 0 {
@@ -119,6 +128,56 @@ pub unsafe extern "C" fn solve(ptr: *const u8, len: usize) -> u32 {
     OUT_PTR = out.as_ptr();
     core::mem::forget(out);
     0
+}
+
+/// Answers a cases.json laid out exactly as JSON.stringify writes the harness's cases ([{"id":"…","input":{"old":"…",
+/// "new":"…"}},…]), reading each case's strings in the same pass that cuts their lines. False, with out partly
+/// written, on any other layout: the caller then starts over with the general parser.
+unsafe fn solve_fast(buf: &[u8], st: &mut State, out: &mut Vec<u8>) -> bool {
+    const HEAD: &[u8] = b"{\"id\":\"";
+    const INPUT: &[u8] = b"\",\"input\":{\"old\":\"";
+    const TAIL: &[u8] = b"\"}}";
+    let len = buf.len();
+    if len < 2 || buf[0] != b'[' || buf[len - 1] != b']' || buf[1] == b']' {
+        return false;
+    }
+    out.push(b'[');
+    let mut i = 1;
+    loop {
+        if !buf[i..].starts_with(HEAD) {
+            return false;
+        }
+        i += HEAD.len();
+        let q = find2(buf.as_ptr(), i, len, b'"', BACKSLASH);
+        if q >= len || buf[q] != b'"' {
+            return false;
+        }
+        i = q;
+        if !buf[i..].starts_with(INPUT) {
+            return false;
+        }
+        i += INPUT.len();
+        out.push(b'"');
+        let e = st.diff_open(buf, i, out);
+        if e == usize::MAX {
+            return false;
+        }
+        out.push(b'"');
+        i = e;
+        if !buf[i..].starts_with(TAIL) {
+            return false;
+        }
+        i += TAIL.len();
+        if i == len - 1 {
+            out.push(b']');
+            return true;
+        }
+        if buf[i] != b',' {
+            return false;
+        }
+        out.push(b',');
+        i += 1;
+    }
 }
 
 // ---------------------------------------------------------------- JSON: find each case's old and new strings
@@ -400,7 +459,23 @@ unsafe fn find1(bp: *const u8, i: usize, e: usize, c: u8) -> usize {
     find2(bp, i, e, c, c)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline(always)]
+unsafe fn find2(bp: *const u8, mut i: usize, e: usize, c1: u8, c2: u8) -> usize {
+    let (v1, v2) = (_mm256_set1_epi8(c1 as i8), _mm256_set1_epi8(c2 as i8));
+    while i < e {
+        let x = _mm256_loadu_si256(bp.add(i) as *const __m256i);
+        let m = _mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(x, v1), _mm256_cmpeq_epi8(x, v2))) as u32;
+        if m != 0 {
+            let r = i + m.trailing_zeros() as usize;
+            return if r < e { r } else { e };
+        }
+        i += 32;
+    }
+    e
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 #[inline(always)]
 unsafe fn find2(bp: *const u8, mut i: usize, e: usize, c1: u8, c2: u8) -> usize {
     while i < e {
@@ -474,8 +549,10 @@ impl State {
         }
     }
 
-    /// Cuts the escaped string buf[s..e] into lines (after every \n escape) and interns each.
-    fn lines(&mut self, buf: &[u8], s: usize, e: usize, which: u8) -> bool {
+    /// Cuts the escaped string buf[s..e] into lines (after every \n escape) and interns each. With OPEN, e is the
+    /// buffer's end and the string ends at its first unescaped quote, found in the same scan: the end is returned
+    /// (usize::MAX on a refused input), so the JSON is read once, not once to find the strings and again to cut them.
+    fn lines<const OPEN: bool>(&mut self, buf: &[u8], s: usize, mut e: usize, which: u8) -> usize {
         let mut ids = core::mem::take(if which == 0 { &mut self.a } else { &mut self.b });
         let mut starts = core::mem::take(if which == 0 { &mut self.a_s } else { &mut self.b_s });
         let mut nls = core::mem::take(if which == 0 { &mut self.a_nl } else { &mut self.b_nl });
@@ -510,9 +587,16 @@ impl State {
                         }
                     }
                 }
-                // the next backslash, 16 bytes at a time
-                i = find1(bp, i, e, BACKSLASH);
+                // the next backslash (or, OPEN, quote), 16 bytes at a time
+                i = if OPEN { find2(bp, i, e, BACKSLASH, b'"') } else { find1(bp, i, e, BACKSLASH) };
                 if i >= e {
+                    if OPEN {
+                        ok = false;
+                    }
+                    break 'outer;
+                }
+                if OPEN && *bp.add(i) == b'"' {
+                    e = i;
                     break 'outer;
                 }
                 let c2 = *bp.add(i + 1);
@@ -553,7 +637,11 @@ impl State {
             self.b_s = starts;
             self.b_nl = nls;
         }
-        ok
+        if ok {
+            e
+        } else {
+            usize::MAX
+        }
     }
 
     /// The id of the line buf[s..e) of the old text (which 0) or the new one (which 1). A new line is first compared
@@ -636,24 +724,49 @@ impl State {
         }
     }
 
-    fn diff(&mut self, buf: &[u8], o: (usize, usize), nw: (usize, usize), out: &mut Vec<u8>) -> bool {
+    fn reset(&mut self) {
         self.tab.fill(0);
         self.id_pos.clear();
         self.pred = 0;
         self.id_s.clear();
         self.id_e.clear();
-        tick!(t0);
+    }
+
+    /// The patch of one case whose old and new strings are buf[o.0..o.1) and buf[nw.0..nw.1), appended to out.
+    fn diff(&mut self, buf: &[u8], o: (usize, usize), nw: (usize, usize), out: &mut Vec<u8>) -> bool {
+        self.reset();
+        if self.lines::<false>(buf, o.0, o.1, 0) == usize::MAX || self.lines::<false>(buf, nw.0, nw.1, 1) == usize::MAX
+        {
+            return false;
+        }
+        self.finish(buf, out);
+        true
+    }
+
+    /// The patch of one case whose old string's bytes start at os, written as JSON.stringify writes it: the old
+    /// string, then `","new":"`, then the new string. Returns the index of the new string's closing quote, or
+    /// usize::MAX if the bytes are laid out otherwise (the caller then reads the file the general way).
+    fn diff_open(&mut self, buf: &[u8], os: usize, out: &mut Vec<u8>) -> usize {
+        const MID: &[u8] = b"\",\"new\":\"";
+        self.reset();
         tick!(ta);
-        if !self.lines(buf, o.0, o.1, 0) {
-            return false;
-        }
+        let oe = self.lines::<true>(buf, os, buf.len(), 0);
         add!(11, ta);
-        tick!(tb);
-        if !self.lines(buf, nw.0, nw.1, 1) {
-            return false;
+        if oe == usize::MAX || !buf[oe..].starts_with(MID) {
+            return usize::MAX;
         }
+        tick!(tb);
+        let ne = self.lines::<true>(buf, oe + MID.len(), buf.len(), 1);
         add!(12, tb);
-        add!(0, t0);
+        if ne == usize::MAX {
+            return usize::MAX;
+        }
+        self.finish(buf, out);
+        ne
+    }
+
+    /// The edit script and patch of the lines `lines` cut, appended to out.
+    fn finish(&mut self, buf: &[u8], out: &mut Vec<u8>) {
         let n = self.a.len();
         let m = self.b.len();
         let nids = self.id_s.len();
@@ -685,7 +798,6 @@ impl State {
         tick!(t1);
         self.emit(buf, out);
         add!(1, t1);
-        true
     }
 
     /// The edit script of a[p..p+nn] into b[p..p+mm]: marks the kept lines.
@@ -814,6 +926,10 @@ impl State {
             tick!(t3);
             let mut d = self.search::<true>(&a, &b, n as i32, m as i32, ub);
             add!(3, t3);
+            count!(5, 1);
+            count!(6, n + m);
+            count!(7, d);
+            count!(14, ub);
             if d < 0 {
                 d = self.search::<false>(&a, &b, n as i32, m as i32, i32::MAX);
             }
